@@ -185,20 +185,23 @@ def get_notification(notification_id):
     return ok(notif)
 
 
+
 @bp.post("/notifications")
 def send_notification():
     """Body JSON:
     {
-      "target_type": "user" | "all" | "topic",
-      "user_id": 1,            ← wajib jika target_type = "user"
-      "topic": "kelas",        ← wajib jika target_type = "topic"
+      "target_type": "user" | "all" | "topic" | "prodi",
+      "user_id": 1,
+      "topic": "kelas",
+      "prodi": "Sistem Informasi",
       "title": "Judul",
       "body": "Isi pesan",
-      "image": "https://...",  ← opsional
-      "data": {"kategori": "pengumuman"}   ← opsional
+      "image": "https://...",
+      "data": {"kategori": "pengumuman"}
     }
     """
     body = request.get_json(silent=True)
+
     if not isinstance(body, dict):
         return error("Body harus JSON object", 400)
 
@@ -208,84 +211,169 @@ def send_notification():
     text = str(body.get("body", "")).strip()
     image = str(body.get("image") or "").strip() or None
     data = body.get("data") or {}
+    prodi = str(body.get("prodi") or "").strip()
 
     errors = {}
-    if target_type not in ("user", "all", "topic"):
-        errors["target_type"] = "Harus 'user', 'all', atau 'topic'"
+
+    if target_type not in ("user", "all", "topic", "prodi"):
+        errors["target_type"] = "Harus 'user', 'all', 'topic', atau 'prodi'"
+
     if not title:
         errors["title"] = "Judul wajib diisi"
+
     if not text:
         errors["body"] = "Isi pesan wajib diisi"
+
     if not isinstance(data, dict):
         errors["data"] = "data harus JSON object"
+
     if target_type == "topic" and not str(body.get("topic", "")).strip():
         errors["topic"] = "Nama topic wajib diisi"
+
     if target_type == "user" and not isinstance(body.get("user_id"), int):
         errors["user_id"] = "user_id (angka) wajib diisi"
+
+    if target_type == "prodi" and not prodi:
+        errors["prodi"] = "Nama prodi wajib diisi"
+
     if errors:
         return error("Data tidak valid", 422, errors)
 
-    # 2. TENTUKAN PENERIMA (untuk kotak masuk di database)
+    # 2. TENTUKAN PENERIMA
     if target_type == "user":
-        user = query_one("SELECT id, email FROM users WHERE id = %s", (body["user_id"],))
+        user = query_one(
+            "SELECT id, email FROM users WHERE id = %s",
+            (body["user_id"],)
+        )
+
         if user is None:
             return error("User tujuan tidak ditemukan", 404)
-        recipients, target = [user["id"]], user["email"]
+
+        recipients = [user["id"]]
+        target = user["email"]
+
+    elif target_type == "prodi":
+        recipients = [
+            r["id"] for r in query_all(
+                "SELECT id FROM users WHERE prodi = %s AND is_active = 1",
+                (prodi,)
+            )
+        ]
+        target = prodi
+
     else:
-        # "all" dan "topic": semua user aktif dianggap penerima,
-        # karena aplikasi otomatis subscribe ke topic "kelas".
-        recipients = [r["id"] for r in query_all("SELECT id FROM users WHERE is_active = 1")]
+        recipients = [
+            r["id"] for r in query_all(
+                "SELECT id FROM users WHERE is_active = 1"
+            )
+        ]
+
         target = body["topic"].strip() if target_type == "topic" else None
 
     # 3. SIMPAN NOTIFIKASI + PENERIMA
     notif_id = execute(
-        "INSERT INTO notifications (target_type, target, title, body, image_url, data) "
+        "INSERT INTO notifications "
+        "(target_type, target, title, body, image_url, data) "
         "VALUES (%s, %s, %s, %s, %s, %s)",
-        (target_type, target, title, text, image, json.dumps(data, ensure_ascii=False)),
+        (
+            target_type,
+            target,
+            title,
+            text,
+            image,
+            json.dumps(data, ensure_ascii=False)
+        )
     )
+
     for uid in recipients:
         execute(
-            "INSERT INTO notification_recipients (notification_id, user_id) VALUES (%s, %s)",
-            (notif_id, uid),
+            "INSERT INTO notification_recipients "
+            "(notification_id, user_id) VALUES (%s, %s)",
+            (notif_id, uid)
         )
 
     # 4. KIRIM KE FCM
-    # notification_id ikut dikirim agar aplikasi bisa menandai "sudah dibaca"
     payload_data = {**data, "notification_id": notif_id}
+
     results, sent, failed = [], 0, 0
+
     try:
         if target_type == "topic":
-            status, resp = fcm.send(fcm.build_message("topic", target, title, text, image, payload_data))
-            results.append({"topic": target, "status": status, "response": resp})
+            status, resp = fcm.send(
+                fcm.build_message(
+                    "topic", target, title, text, image, payload_data
+                )
+            )
+
+            results.append({
+                "topic": target,
+                "status": status,
+                "response": resp
+            })
+
             sent, failed = (1, 0) if status == 200 else (0, 1)
+
         else:
             placeholders = ", ".join(["%s"] * len(recipients)) or "NULL"
+
             devices = query_all(
-                f"SELECT d.id, d.fcm_token, u.email FROM devices d JOIN users u ON u.id = d.user_id "
+                "SELECT d.id, d.fcm_token, u.email "
+                "FROM devices d JOIN users u ON u.id = d.user_id "
                 f"WHERE d.user_id IN ({placeholders})",
-                recipients,
+                recipients
             )
+
             for dev in devices:
-                msg = fcm.build_message("token", dev["fcm_token"], title, text, image, payload_data)
+                msg = fcm.build_message(
+                    "token",
+                    dev["fcm_token"],
+                    title,
+                    text,
+                    image,
+                    payload_data
+                )
+
                 status, resp = fcm.send(msg)
-                result = {"device_id": dev["id"], "email": dev["email"], "status": status}
+
+                result = {
+                    "device_id": dev["id"],
+                    "email": dev["email"],
+                    "status": status
+                }
+
                 if status == 200:
                     sent += 1
                 else:
                     failed += 1
                     result["response"] = resp
+
                     if fcm.is_token_dead(status, resp):
-                        execute("DELETE FROM devices WHERE id = %s", (dev["id"],))
-                        result["note"] = "Token tidak berlaku → device dihapus otomatis"
+                        execute(
+                            "DELETE FROM devices WHERE id = %s",
+                            (dev["id"],)
+                        )
+
+                        result["note"] = (
+                            "Token tidak berlaku → device dihapus otomatis"
+                        )
+
                 results.append(result)
-    except Exception as e:  # service account hilang, internet mati, dst.
+
+    except Exception as e:
         results.append({"error": str(e)})
         failed += 1
 
     # 5. SIMPAN HASIL PENGIRIMAN
     execute(
-        "UPDATE notifications SET sent_count = %s, failed_count = %s, fcm_response = %s WHERE id = %s",
-        (sent, failed, json.dumps(results, ensure_ascii=False), notif_id),
+        "UPDATE notifications "
+        "SET sent_count = %s, failed_count = %s, fcm_response = %s "
+        "WHERE id = %s",
+        (
+            sent,
+            failed,
+            json.dumps(results, ensure_ascii=False),
+            notif_id
+        )
     )
 
     return ok(
@@ -294,8 +382,10 @@ def send_notification():
             "recipient_count": len(recipients),
             "sent_count": sent,
             "failed_count": failed,
-            "results": results,
+            "results": results
         },
-        "Notifikasi disimpan & dikirim" if failed == 0 else "Notifikasi disimpan, sebagian gagal dikirim",
-        201,
+        "Notifikasi disimpan & dikirim" if failed == 0
+        else "Notifikasi disimpan, sebagian gagal dikirim",
+        201
     )
+
